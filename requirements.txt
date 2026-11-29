@@ -1,1 +1,7 @@
-torch>=2.4
+# Training, export and evaluation (arm/). CPU torch is enough:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+# Upper bounds stop a future major release from silently changing results;
+# constraints.txt pins the exact versions CI runs with.
+torch>=2.4,<3
+numpy>=1.26,<3   # torch warns "Failed to initialize NumPy" without it

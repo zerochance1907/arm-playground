@@ -3,7 +3,8 @@ name: Sync to Hugging Face
 # Rebuilds and verifies the Hub model files and the Space, then publishes them to
 # https://huggingface.co/<HF_USERNAME>/arm-playground and .../spaces/<HF_USERNAME>/arm-playground.
 # Needs the repository secret HF_TOKEN (a write token) and the repository variable
-# HF_USERNAME. Without them the publish step is skipped, not failed.
+# HF_USERNAME. Without them the publish step is skipped, not failed, but the run shows a
+# warning annotation and a job summary saying the Hub copy is stale and what to set.
 
 on:
   push:
@@ -29,12 +30,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install export dependencies (CPU torch)
+      - name: Install export dependencies (CPU torch, pinned by constraints.txt)
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -r hf/requirements.txt
-      - name: Export to safetensors + ONNX and verify against web/policy.js
-        run: python hf/export_hub.py
+          pip install torch --index-url https://download.pytorch.org/whl/cpu -c constraints.txt
+          pip install -r hf/requirements.txt -c constraints.txt
+      - name: Export to safetensors + ONNX, verify against web/policy.js, and check hf/model is up to date
+        run: python hf/export_hub.py --check
       - name: Build the static Space
         run: python hf/build_space.py
       - name: Check credentials
@@ -44,7 +45,20 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Hugging Face publish skipped::Set the HF_TOKEN repository secret and the HF_USERNAME repository variable to publish to the Hub."
+            missing=""
+            [ -z "$HF_TOKEN" ] && missing="the HF_TOKEN repository secret (a write token)"
+            [ -z "$HF_USERNAME" ] && missing="${missing:+$missing and }the HF_USERNAME repository variable"
+            # A warning (not a notice) so a green run that published nothing is visible on the run page.
+            echo "::warning title=Hugging Face publish skipped::Nothing was published, so the Hub copy is now stale. Missing: $missing. Set it under Settings > Secrets and variables > Actions, then re-run this workflow."
+            {
+              echo "### :warning: Hugging Face publish skipped"
+              echo ""
+              echo "The model files and Space were rebuilt and verified, but **nothing was uploaded**:"
+              echo "the Hub copy no longer matches \`main\`."
+              echo ""
+              echo "Missing: $missing. Add it under **Settings > Secrets and variables > Actions**"
+              echo "(secret \`HF_TOKEN\`, variable \`HF_USERNAME\`), then re-run this workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
             python hf/publish.py --user "${HF_USERNAME:-example-user}" --dry-run
           fi
       - name: Publish model repo and Space
