@@ -1,0 +1,7 @@
+# Files whose exact bytes are checked (hf/export_hub.py --check) or published to the Hub:
+# keep them LF in every checkout, including Windows with core.autocrlf=true.
+hf/** text=auto eol=lf
+web/** text=auto eol=lf
+*.safetensors binary
+*.onnx binary
+*.jpg binary
