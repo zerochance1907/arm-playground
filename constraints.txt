@@ -1,0 +1,9 @@
+# Exact versions CI installs (pip install ... -c constraints.txt). The ONNX files embed the
+# torch version, so `python hf/export_hub.py --check` compares bytes only under these pins.
+# Bump them together, then re-run `python hf/export_hub.py` and commit hf/model/.
+torch==2.15.0
+numpy==2.5.4
+safetensors==0.8.0
+onnx==1.23.2
+onnxruntime==1.32.0
+huggingface_hub==2.4.0

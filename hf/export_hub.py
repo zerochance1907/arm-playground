@@ -2,6 +2,7 @@
 
     pip install -r hf/requirements.txt
     python hf/export_hub.py              # writes hf/model/{reach,push}.{safetensors,onnx} + config.json
+    python hf/export_hub.py --check      # re-exports to a temp dir; fails if hf/model differs (CI)
 
 The trained .pt checkpoints are not in git, so the source of truth is the JSON the
 browser runs (web/policies/<task>.json, written by arm/export.py). Each model takes the
@@ -15,17 +16,24 @@ the ONNX graph (run with onnxruntime) reproduce
      tests/parity.test.mjs checks web/policy.js against), and
   2. a float64 NumPy port of web/policy.js on thousands of random observations,
 to a max abs difference below 1e-5. Any mismatch exits non-zero.
+
+The output is byte-for-byte reproducible: safetensors headers are written with sorted
+keys (the library's own writer orders __metadata__ randomly) and text files use LF.
+The ONNX files embed the torch version, so --check compares bytes reliably only with the
+versions in constraints.txt (what CI installs).
 """
 import argparse
 import hashlib
 import json
+import struct
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -34,6 +42,7 @@ from arm import sim  # noqa: E402  (pure torch; used for obs layout, constants a
 TASKS = ("reach", "push")
 TOL = 1e-5
 OPSET = 17
+OUTPUTS = ["config.json"] + [f"{t}.{ext}" for t in TASKS for ext in ("safetensors", "onnx")]
 
 JOINTS = ("base_yaw", "shoulder", "elbow", "wrist")
 _JOINT_OBS = [f"sin_q_{j}" for j in JOINTS] + [f"cos_q_{j}" for j in JOINTS] + [f"qd_{j}_over_vmax" for j in JOINTS]
@@ -120,6 +129,26 @@ def trace_obs(task):
     return np.stack(obs), np.asarray(actions, np.float64)
 
 
+def save_safetensors_stable(tensors, path, metadata):
+    """Write a .safetensors file whose bytes depend only on the tensors and metadata.
+
+    safetensors keeps __metadata__ in a Rust HashMap, so its key order (and therefore the
+    file's bytes) changes from run to run. Re-serialize the JSON header with sorted
+    metadata keys and tensors in data order, padded with spaces to 8 bytes as the format
+    requires. Offsets are relative to the end of the header, so the data block is unchanged.
+    """
+    raw = save(tensors, metadata=metadata)
+    n = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8:8 + n])
+    meta = header.pop("__metadata__", None)
+    canon = {"__metadata__": dict(sorted(meta.items()))} if meta else {}
+    for name in sorted(header, key=lambda k: (header[k]["data_offsets"], k)):
+        canon[name] = header[name]
+    hb = json.dumps(canon, separators=(",", ":")).encode("utf-8")
+    hb += b" " * (-len(hb) % 8)
+    Path(path).write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
+
+
 def export_onnx(model, obs_dim, path):
     dummy = torch.zeros(1, obs_dim)
     kwargs = dict(
@@ -200,12 +229,9 @@ def task_config(task, policy, src):
     }
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--out", type=Path, default=ROOT / "hf" / "model")
-    args = ap.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-
+def export_all(out):
+    """Export both tasks plus config.json into `out`; returns True if verification passed."""
+    out.mkdir(parents=True, exist_ok=True)
     config = {
         "name": "arm-playground",
         "framework": "pytorch",
@@ -231,19 +257,76 @@ def main():
         policy, src = load_policy_json(task)
         print(f"{task}: obs_dim {policy['obs_dim']}, layers {[ (len(l['w'][0]), len(l['b'])) for l in policy['layers']]}")
         model = build(policy)
-        st_path, onnx_path = args.out / f"{task}.safetensors", args.out / f"{task}.onnx"
+        st_path, onnx_path = out / f"{task}.safetensors", out / f"{task}.onnx"
         tensors = {k: v.detach().contiguous() for k, v in model.state_dict().items()}
-        save_file(tensors, str(st_path), metadata={"task": task, "format": "pt", "source": f"web/policies/{task}.json"})
+        save_safetensors_stable(tensors, st_path,
+                                metadata={"task": task, "format": "pt", "source": f"web/policies/{task}.json"})
         export_onnx(model, policy["obs_dim"], onnx_path)
         all_ok &= verify(task, policy, st_path, onnx_path)
         config["tasks"][task] = task_config(task, policy, src)
         for p in (st_path, onnx_path):
             print(f"  wrote {p.relative_to(ROOT) if p.is_relative_to(ROOT) else p} ({p.stat().st_size / 1024:.0f} KB)")
 
-    (args.out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    if not all_ok:
-        sys.exit(f"VERIFICATION FAILED: exported models do not match web/policy.js within {TOL:g}")
-    print(f"verification passed (tolerance {TOL:g}); wrote {args.out / 'config.json'}")
+    (out / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return all_ok
+
+
+def _onnx_only_producer_differs(a, b):
+    """(whether two ONNX files match apart from producer_version, version in a, version in b)"""
+    import onnx
+
+    ma, mb = onnx.load_from_string(a), onnx.load_from_string(b)
+    va, vb = ma.producer_version, mb.producer_version
+    ma.producer_version = vb
+    return ma.SerializeToString() == mb.SerializeToString(), va, vb
+
+
+def compare(fresh, committed):
+    """Byte-compare a fresh export with the committed files. Returns a list of problems."""
+    problems = []
+    for name in OUTPUTS:
+        a, b = fresh / name, committed / name
+        if not b.is_file():
+            problems.append(f"{name}: missing from {committed}")
+            continue
+        fa, fb = a.read_bytes(), b.read_bytes()
+        if fa == fb:
+            print(f"  same {name} ({len(fb)} bytes)")
+            continue
+        why = "content differs"
+        if name.endswith(".onnx"):
+            only, va, vb = _onnx_only_producer_differs(fa, fb)
+            if only:
+                why = f"only the producer (torch) version differs: {vb} committed vs {va} here; use constraints.txt"
+        elif b"\r\n" in fb and fb.replace(b"\r\n", b"\n") == fa:
+            why = "CRLF line endings in the committed copy"
+        problems.append(f"{name}: {why}")
+        print(f"  DRIFT {name}: {why}")
+    return problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", type=Path, default=ROOT / "hf" / "model")
+    ap.add_argument("--check", action="store_true",
+                    help="export to a temp dir and fail if the files in --out are not byte-identical")
+    args = ap.parse_args(argv)
+
+    if not args.check:
+        if not export_all(args.out):
+            sys.exit(f"VERIFICATION FAILED: exported models do not match web/policy.js within {TOL:g}")
+        print(f"verification passed (tolerance {TOL:g}); wrote {args.out / 'config.json'}")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if not export_all(Path(tmp)):
+            sys.exit(f"VERIFICATION FAILED: exported models do not match web/policy.js within {TOL:g}")
+        print(f"verification passed (tolerance {TOL:g}); comparing with {args.out}:")
+        problems = compare(Path(tmp), args.out)
+    if problems:
+        sys.exit(f"DRIFT: {args.out} does not match a fresh export of web/policies/*.json "
+                 f"({len(problems)} file(s)). Run `python hf/export_hub.py` and commit hf/model/.")
+    print(f"{args.out} is up to date: all {len(OUTPUTS)} files are byte-identical to a fresh export")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
-"""PPO for the arm tasks: thousands of simulated arms stepped in parallel in PyTorch.
+"""PPO for the arm tasks: about a thousand simulated arms stepped in parallel in PyTorch.
 
-    python -m arm.train reach            # ~10M steps
-    python -m arm.train push --steps 60e6
+    python -m arm.train reach --steps 20e6                     # what the shipped Reach policy used
+    python -m arm.imitate                                      # Push step 1: DAgger bootstrap
+    python -m arm.train push --init checkpoints/push.pt --steps 10e6 --lr 1e-4 --critic-warmup 20
+
+Checkpoints go to checkpoints/<task>.pt unless --out is given.
 """
 import argparse
 import json
@@ -63,6 +66,13 @@ def metric(env):
 
 def train(task, steps, n_envs, rollout, epochs, minibatches, lr, seed, out, ent_coef=0.0,
           init=None, critic_warmup=0):
+    """Run PPO and save checkpoints to `out`. Raises ValueError if `steps` is too small
+    for a single update (n_envs * rollout env steps), since then nothing would be written."""
+    per_update = n_envs * rollout
+    if steps < per_update:
+        raise ValueError(f"--steps {steps:g} is less than one PPO update ({n_envs} envs x {rollout} "
+                         f"rollout = {per_update} steps): no update would run and no checkpoint "
+                         f"would be written. Use --steps {per_update} or more.")
     torch.manual_seed(seed)
     env = ENVS[task](n_envs, seed=seed)
     norm = RunningNorm(env.obs_dim)
@@ -147,7 +157,7 @@ def train(task, steps, n_envs, rollout, epochs, minibatches, lr, seed, out, ent_
     return out
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("task", choices=list(ENVS))
     ap.add_argument("--steps", type=float, default=10e6)
@@ -160,11 +170,15 @@ def main():
     ap.add_argument("--ent", type=float, default=0.0, help="entropy bonus (keeps exploring)")
     ap.add_argument("--init", help="checkpoint to refine instead of starting from scratch")
     ap.add_argument("--critic-warmup", type=int, default=0, help="updates that train only the value net")
-    args = ap.parse_args()
-    out = ROOT / "checkpoints" / f"{args.task}.pt"
-    out.parent.mkdir(exist_ok=True)
-    train(args.task, args.steps, args.envs, args.rollout, args.epochs, args.minibatches,
-          args.lr, args.seed, out, args.ent, args.init, args.critic_warmup)
+    ap.add_argument("--out", type=Path, help="checkpoint path (default: checkpoints/<task>.pt)")
+    args = ap.parse_args(argv)
+    out = args.out or ROOT / "checkpoints" / f"{args.task}.pt"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        train(args.task, args.steps, args.envs, args.rollout, args.epochs, args.minibatches,
+              args.lr, args.seed, out, args.ent, args.init, args.critic_warmup)
+    except ValueError as e:
+        ap.error(str(e))   # exits with status 2; nothing was trained or saved
     print(json.dumps({"saved": str(out)}))
 
 
