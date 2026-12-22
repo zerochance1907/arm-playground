@@ -1,8 +1,9 @@
 # Hugging Face export + publishing (separate from the training requirements in ../requirements.txt)
 # CPU torch is enough: pip install torch --index-url https://download.pytorch.org/whl/cpu
-torch>=2.4
-safetensors>=0.4
-onnx>=1.16
-onnxruntime>=1.18   # verification of the exported ONNX graphs
-numpy>=1.26
-huggingface_hub>=0.25   # hf/publish.py only
+# CI installs these with -c constraints.txt (exact versions), which keeps the ONNX bytes stable.
+torch>=2.4,<3
+safetensors>=0.4,<1
+onnx>=1.16,<2
+onnxruntime>=1.18,<2   # verification of the exported ONNX graphs
+numpy>=1.26,<3
+huggingface_hub>=0.25,<3   # hf/publish.py only

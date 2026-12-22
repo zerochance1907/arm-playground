@@ -29,10 +29,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -r hf/requirements.txt
-      - name: Export to safetensors + ONNX and verify (torch, onnxruntime vs web/policy.js)
-        run: python hf/export_hub.py --out "$RUNNER_TEMP/hf-model"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu -c constraints.txt
+          pip install -r hf/requirements.txt -c constraints.txt
+      - name: Export to safetensors + ONNX, verify (torch, onnxruntime vs web/policy.js), fail if hf/model drifted
+        run: python hf/export_hub.py --check
+      - name: Python tests
+        run: python -m unittest discover -s tests -v
+      - name: Score the shipped browser policies (web/policies/*.json)
+        run: python -m arm.evaluate --shipped --episodes 500
       - name: Build the Space and dry-run the publish
         run: |
           python hf/build_space.py
@@ -46,7 +50,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu -c constraints.txt
+          pip install -r requirements.txt -c constraints.txt
       - name: Train briefly on both tasks (Push via imitation, then PPO)
         run: |
           python -m arm.train reach --steps 2e5 --envs 256
